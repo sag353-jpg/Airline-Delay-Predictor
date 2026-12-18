@@ -1,9 +1,13 @@
 """Predict delay risk for a single flight (used by app.py).
 
 Lookup tables come from the BTS history: build them once with `python predict.py build`.
+The app reads only app_data/, which is committed to git so it can be hosted. After retraining or
+rebuilding the tables, refresh it with `python predict.py export`.
 """
 import json
+import shutil
 import sys
+import zipfile
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -18,6 +22,7 @@ from weather import WEATHER_FEATURES, add_weather_features, airport_coords, fetc
 
 MODELS_DIR = Path(__file__).parent / "models"
 TABLES_DIR = MODELS_DIR / "tables"
+APP_DATA_DIR = Path(__file__).parent / "app_data"
 
 # How many recent weeks of schedule to use for "typical" congestion and flight lookups
 RECENT_WEEKS = 8
@@ -65,22 +70,59 @@ def build_tables():
     print(f"Saved lookup tables to {TABLES_DIR}")
 
 
+def city_names(codes):
+    """Airport code -> "City, ST", from the BTS files (newest first, until every code is found)."""
+    from data import BTS_DIR
+    names = {}
+    for path in sorted(BTS_DIR.glob("ontime_*.zip"), reverse=True):
+        with zipfile.ZipFile(path) as z:
+            csv_name = next(n for n in z.namelist() if n.endswith(".csv"))
+            month = pd.read_csv(z.open(csv_name), usecols=["Origin", "OriginCityName"]).drop_duplicates("Origin")
+        names = {**dict(zip(month["Origin"], month["OriginCityName"])), **names}
+        if set(codes) <= set(names):
+            break
+    # BTS labels the Pacific territories "TT"
+    return {code: name.removesuffix(", TT") for code, name in names.items()}
+
+
+def export_app_data(model_name="advance"):
+    """Copy what the app needs into app_data/, with the model in XGBoost's compact binary format."""
+    APP_DATA_DIR.mkdir(exist_ok=True)
+    booster = xgb.Booster()
+    booster.load_model(MODELS_DIR / f"{model_name}.json")
+    booster.save_model(APP_DATA_DIR / f"{model_name}.ubj")
+    meta_name = f"{model_name}_meta.json"
+    shutil.copy(MODELS_DIR / meta_name, APP_DATA_DIR / meta_name)
+    for table in TABLES_DIR.glob("*.parquet"):
+        shutil.copy(table, APP_DATA_DIR / table.name)
+
+    # Coordinates for just the airports the model knows
+    categories = json.loads((MODELS_DIR / meta_name).read_text())["categories"]
+    coords = airport_coords()
+    coords = coords[coords["IATA_CODE"].isin(set(categories["ORIGIN"]) | set(categories["DEST"]))]
+    cities = city_names(coords["IATA_CODE"])
+    coords = coords.assign(CITY=[cities.get(c, c) for c in coords["IATA_CODE"]])
+    coords.to_csv(APP_DATA_DIR / "airports.csv", index=False)
+    print(f"Saved app files to {APP_DATA_DIR}")
+
+
 class Predictor:
     def __init__(self, model_name="advance"):
-        self.meta = json.loads((MODELS_DIR / f"{model_name}_meta.json").read_text())
+        self.meta = json.loads((APP_DATA_DIR / f"{model_name}_meta.json").read_text())
         self.booster = xgb.Booster()
-        self.booster.load_model(MODELS_DIR / f"{model_name}.json")
-        self.routes = pd.read_parquet(TABLES_DIR / "routes.parquet").set_index(
+        self.booster.load_model(APP_DATA_DIR / f"{model_name}.ubj")
+        self.routes = pd.read_parquet(APP_DATA_DIR / "routes.parquet").set_index(
             ["ORIGIN_AIRPORT", "DESTINATION_AIRPORT"])
-        self.origin_hour = pd.read_parquet(TABLES_DIR / "origin_hour_deps.parquet").set_index(
+        self.origin_hour = pd.read_parquet(APP_DATA_DIR / "origin_hour_deps.parquet").set_index(
             ["ORIGIN_AIRPORT", "DAY_OF_WEEK", "DEP_HOUR"])["COUNT"]
-        self.origin_day = pd.read_parquet(TABLES_DIR / "origin_day_deps.parquet").set_index(
+        self.origin_day = pd.read_parquet(APP_DATA_DIR / "origin_day_deps.parquet").set_index(
             ["ORIGIN_AIRPORT", "DAY_OF_WEEK"])["COUNT"]
-        self.dest_hour = pd.read_parquet(TABLES_DIR / "dest_hour_arrs.parquet").set_index(
+        self.busiest_airports = self.origin_day.groupby(level=0).sum().sort_values(ascending=False).index.tolist()
+        self.dest_hour = pd.read_parquet(APP_DATA_DIR / "dest_hour_arrs.parquet").set_index(
             ["DESTINATION_AIRPORT", "DAY_OF_WEEK", "ARR_HOUR"])["COUNT"]
-        self.flight_numbers = pd.read_parquet(TABLES_DIR / "flight_numbers.parquet")
-        self.airline_rates = pd.read_parquet(TABLES_DIR / "airlines.parquet").set_index("AIRLINE")["DELAY_RATE"]
-        self.coords = airport_coords().set_index("IATA_CODE")
+        self.flight_numbers = pd.read_parquet(APP_DATA_DIR / "flight_numbers.parquet")
+        self.airline_rates = pd.read_parquet(APP_DATA_DIR / "airlines.parquet").set_index("AIRLINE")["DELAY_RATE"]
+        self.coords = pd.read_csv(APP_DATA_DIR / "airports.csv", keep_default_na=False).set_index("IATA_CODE")
         self._tz = TimezoneFinder()
 
     # --- options for the app's dropdowns ---
@@ -110,6 +152,46 @@ class Predictor:
         weather: optional DataFrame of hourly forecasts (IATA_CODE, TIME, ...); fetched if None.
         """
         flight_date = pd.Timestamp(flight_date)
+        route = self.route_info(origin, dest)
+        row = self.flight_row(airline, origin, dest, flight_date, dep_hhmm, arr_hhmm)
+        frame = self.add_weather([row], flight_date, weather)
+        has_weather = frame[WEATHER_FEATURES].notna().any(axis=1).iloc[0]
+
+        X = self.model_input(frame)
+        dmatrix = xgb.DMatrix(X, enable_categorical=True)
+        raw = float(self.booster.predict(dmatrix)[0])
+        contribs = self.booster.predict(dmatrix, pred_contribs=True)[0]
+
+        return {
+            "probability": self.calibrate(raw),
+            "route_rate": float(route["DELAY_RATE"]) if route is not None else None,
+            "route_flights": int(route["FLIGHTS"]) if route is not None else 0,
+            "airline_rate": float(self.airline_rates.get(airline, np.nan)),
+            "has_weather": bool(has_weather),
+            "factors": self.explain(contribs[:-1], origin, dest),
+            "inputs": X.iloc[0].to_dict(),
+        }
+
+    def risk_by_hour(self, airline, origin, dest, flight_date, dep_hhmm, arr_hhmm, weather=None):
+        """Delay probability if this flight left at other hours of the same day (5 AM to 11 PM).
+
+        Returns HOUR, PROBABILITY and SELECTED (the flight's own hour, which matches predict()).
+        """
+        flight_date = pd.Timestamp(flight_date)
+        hours = sorted({*range(5, 24), dep_hhmm // 100})
+        rows = []
+        for hour in hours:
+            shift = (hour - dep_hhmm // 100) * 60
+            arrival = (hhmm_to_minutes(arr_hhmm) + shift) % 1440
+            rows.append(self.flight_row(airline, origin, dest, flight_date, hour * 100 + dep_hhmm % 100,
+                                        arrival // 60 * 100 + arrival % 60))
+        X = self.model_input(self.add_weather(rows, flight_date, weather))
+        raw = self.booster.predict(xgb.DMatrix(X, enable_categorical=True))
+        return pd.DataFrame({"HOUR": hours, "PROBABILITY": [self.calibrate(float(p)) for p in raw],
+                             "SELECTED": [h == dep_hhmm // 100 for h in hours]})
+
+    def flight_row(self, airline, origin, dest, flight_date, dep_hhmm, arr_hhmm):
+        """Every model input except the weather."""
         dow = flight_date.day_of_week + 1  # BTS: 1 = Monday
         row = {
             "AIRLINE": airline, "ORIGIN": origin, "DEST": dest,
@@ -129,31 +211,18 @@ class Predictor:
         row["ORIGIN_HOUR_DEPS"] = self.origin_hour.get((origin, dow, dep_hhmm // 100), 1.0)
         row["ORIGIN_DAY_DEPS"] = self.origin_day.get((origin, dow), 1.0)
         row["DEST_HOUR_ARRS"] = self.dest_hour.get((dest, dow, arr_hhmm // 100), 1.0)
+        return row
 
-        frame = pd.DataFrame([row])
+    def add_weather(self, rows, flight_date, weather):
+        frame = pd.DataFrame(rows)
         if weather is None:
-            weather = self.forecast_weather([origin, dest])
+            weather = self.forecast_weather([rows[0]["ORIGIN"], rows[0]["DEST"]])
         if weather is not None and len(weather):
-            frame = add_weather_features(frame, weather, pd.Series([flight_date.normalize()]))
+            frame = add_weather_features(frame, weather, pd.Series([flight_date.normalize()] * len(frame)))
         for col in WEATHER_FEATURES:
             if col not in frame:
                 frame[col] = np.nan
-        has_weather = frame[WEATHER_FEATURES].notna().any(axis=1).iloc[0]
-
-        X = self.model_input(frame)
-        dmatrix = xgb.DMatrix(X, enable_categorical=True)
-        raw = float(self.booster.predict(dmatrix)[0])
-        contribs = self.booster.predict(dmatrix, pred_contribs=True)[0]
-
-        return {
-            "probability": self.calibrate(raw),
-            "route_rate": float(route["DELAY_RATE"]) if route is not None else None,
-            "route_flights": int(route["FLIGHTS"]) if route is not None else 0,
-            "airline_rate": float(self.airline_rates.get(airline, np.nan)),
-            "has_weather": bool(has_weather),
-            "factors": self.explain(contribs[:-1], origin, dest),
-            "inputs": X.iloc[0].to_dict(),
-        }
+        return frame
 
     def model_input(self, frame):
         X = frame[self.meta["features"]].copy()
@@ -214,6 +283,18 @@ class Predictor:
         except (KeyError, TypeError, ValueError):
             return None
 
+    def typical_arrival(self, origin, dest, flight_date, dep_hhmm):
+        """Local arrival time (HHMM, to the nearest 5 minutes) for a typical flight on this route."""
+        route = self.route_info(origin, dest)
+        if route is not None and pd.notna(route["MEDIAN_SCHEDULED_TIME"]):
+            minutes = route["MEDIAN_SCHEDULED_TIME"]
+        else:  # never flown direct: roughly 40 minutes plus cruising at 450 mph
+            minutes = 40 + self.great_circle_miles(origin, dest) / 7.5
+        departs = (pd.Timestamp(flight_date).normalize() + pd.Timedelta(minutes=hhmm_to_minutes(dep_hhmm))
+                   ).tz_localize(self.timezone(origin), ambiguous=True, nonexistent="shift_forward")
+        arrives = (departs + pd.Timedelta(minutes=float(minutes))).tz_convert(self.timezone(dest)).round("5min")
+        return arrives.hour * 100 + arrives.minute
+
     def great_circle_miles(self, origin, dest):
         lat1, lon1, lat2, lon2 = np.radians(
             [*self.coords.loc[origin, ["LATITUDE", "LONGITUDE"]], *self.coords.loc[dest, ["LATITUDE", "LONGITUDE"]]])
@@ -232,6 +313,8 @@ class Predictor:
 if __name__ == "__main__":
     if sys.argv[1:] == ["build"]:
         build_tables()
+    elif sys.argv[1:] == ["export"]:
+        export_app_data()
     else:
         p = Predictor()
         print(p.predict("DL", "ATL", "LGA", date.today() + pd.Timedelta(days=2), 1730, 1940))

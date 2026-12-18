@@ -1,0 +1,13 @@
+[theme]
+base = "dark"
+primaryColor = "#6CCBFF"
+backgroundColor = "#091722"
+secondaryBackgroundColor = "#122838"
+textColor = "#E8F1F6"
+borderColor = "#274256"
+baseRadius = "6px"
+# B612 was designed for Airbus cockpit displays
+font = "B612:https://fonts.googleapis.com/css2?family=B612:wght@400;700&display=swap"
+
+[browser]
+gatherUsageStats = false

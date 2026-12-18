@@ -31,6 +31,13 @@ TARGET_DELAY_RECALL = 0.70
 
 
 def main():
+    # python train.py day_of  -> retrain just that model (default: all)
+    selected = [a for a in sys.argv[1:] if not a.startswith("--")] or list(MODELS)
+    unknown = set(selected) - set(MODELS)
+    if unknown:
+        sys.exit(f"Unknown model(s): {', '.join(sorted(unknown))}. Choose from: {', '.join(MODELS)}")
+    models = {name: MODELS[name] for name in selected}
+
     flights = prepare_features()
 
     # Drop cancelled/diverted flights (no arrival delay recorded)
@@ -53,7 +60,7 @@ def main():
     MODELS_DIR.mkdir(exist_ok=True)
     y_test = y[is_test]
     results = []  # one row per model for the comparison table at the end
-    for name, features in MODELS.items():
+    for name, features in models.items():
         print(f"\n=== {name} model ({len(features)} features) ===")
         model, threshold = train_model(data[features], y, is_fit, is_val)
 
@@ -72,12 +79,12 @@ def main():
             plot_results(y_test, preds, probs)
 
     if "--skip-baselines" not in sys.argv:
-        results += run_baselines(data, y, is_fit, is_val, is_test)
+        results += run_baselines(models, data, y, is_fit, is_val, is_test)
     print("\n=== Comparison on the 2025 test set ===")
     print(pd.DataFrame(results).to_string(index=False))
 
 
-def run_baselines(data, y, is_fit, is_val, is_test):
+def run_baselines(models, data, y, is_fit, is_val, is_test):
     """Same test set and same threshold rule (70% delayed recall on validation) as XGBoost."""
     y_val, y_test = y[is_val], y[is_test]
     rows = []
@@ -92,7 +99,7 @@ def run_baselines(data, y, is_fit, is_val, is_test):
     rows.append(score("Route delay rate", y_test, test_rate,
                       pick_threshold(y_val, val_rate, TARGET_DELAY_RECALL)))
 
-    for name, features in MODELS.items():
+    for name, features in models.items():
         print(f"=== Baseline: logistic regression ({name} features) ===")
         lr = baselines.logistic_regression(data[features], y, is_fit)
         threshold = pick_threshold(y_val, lr.predict_proba(data.loc[is_val, features])[:, 1], TARGET_DELAY_RECALL)

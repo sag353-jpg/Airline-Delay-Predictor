@@ -33,22 +33,8 @@ def prepare_features():
     prev_sched_arrival = by_plane_day["ARR_MINUTES"].shift()
     flights["TURNAROUND_MIN"] = (flights["DEP_MINUTES"] - prev_sched_arrival).fillna(1440)
 
-    # Previous leg's actual arrival delay. Only valid if predicting AFTER that leg lands
-    # (not at booking time). 0 for the first flight of the day.
-    flights["PREV_ARRIVAL_DELAY"] = by_plane_day["ARRIVAL_DELAY"].shift().fillna(0)
-
-    # Previous leg's departure delay (known earlier than its arrival delay)
-    flights["PREV_DEPARTURE_DELAY"] = by_plane_day["DEPARTURE_DELAY"].shift().fillna(0)
-
-    # Previous leg was cancelled or diverted. Its delays show up as 0 above, which would
-    # otherwise look the same as "on time".
-    prev_cancelled = by_plane_day["CANCELLED"].shift().fillna(0)
-    prev_diverted = by_plane_day["DIVERTED"].shift().fillna(0)
-    flights["PREV_DISRUPTED"] = ((prev_cancelled + prev_diverted) > 0).astype(int)
-
-    # Ground time actually left once the plane gets in: scheduled turnaround minus how late
-    # it arrived. Small or negative = the late arrival will push this departure late too.
-    flights["INBOUND_SLACK"] = flights["TURNAROUND_MIN"] - flights["PREV_ARRIVAL_DELAY"]
+    # Status of the previous leg, as known 1 hour before this departure
+    flights = add_previous_leg_status(flights)
 
     # Flights with no tail number can't be linked to a previous leg
     no_tail = flights["TAIL_NUMBER"].isna()
@@ -120,6 +106,51 @@ ROTATION_FEATURES = ["LEG_OF_DAY", "TURNAROUND_MIN", "PREV_ARRIVAL_DELAY", "PREV
 
 RECENT_WINDOW_START = 180  # minutes before scheduled departure
 RECENT_WINDOW_END = 60     # = how far ahead the prediction is made
+
+
+def add_previous_leg_status(flights):
+    """Previous-leg delays using only what is known RECENT_WINDOW_END minutes before departure.
+
+    flights must be sorted by plane, date and scheduled departure, with DEP_MINUTES,
+    ARR_MINUTES and TURNAROUND_MIN already added. The first leg of the day gets delays of 0.
+    """
+    by_plane_day = flights.groupby(["TAIL_NUMBER", "FLIGHT_DATE"])
+    prev = by_plane_day[["ARR_MINUTES", "SCHEDULED_TIME", "DEPARTURE_DELAY", "ARRIVAL_DELAY",
+                         "CANCELLED", "DIVERTED"]].shift()
+    has_prev = prev["ARR_MINUTES"].notna()
+
+    # All times are in this airport's local time (where the previous leg lands). Its departure
+    # is worked back from its arrival, so the other airport's time zone doesn't matter.
+    now = flights["DEP_MINUTES"] - RECENT_WINDOW_END
+    sched_arr = prev["ARR_MINUTES"]
+    sched_dep = sched_arr - prev["SCHEDULED_TIME"]
+
+    # Missing delays (cancelled/diverted) compare as False, i.e. not departed / not landed
+    departed = sched_dep + prev["DEPARTURE_DELAY"] <= now
+    landed = sched_arr + prev["ARRIVAL_DELAY"] <= now
+
+    # BTS doesn't record when a flight was cancelled or diverted. Assume a cancellation is known
+    # by its scheduled departure, and a diversion by the time the plane was due to land.
+    cancelled = (prev["CANCELLED"] == 1) & (sched_dep <= now)
+    diverted = (prev["DIVERTED"] == 1) & departed & (sched_arr + prev["DEPARTURE_DELAY"] <= now)
+    flights["PREV_DISRUPTED"] = (cancelled | diverted).astype(int)
+
+    # Actual delays, left missing if they haven't happened yet
+    known_zero = ~has_prev | cancelled
+    flights["PREV_ARRIVAL_DELAY"] = prev["ARRIVAL_DELAY"].where(landed).mask(known_zero, 0)
+    flights["PREV_DEPARTURE_DELAY"] = prev["DEPARTURE_DELAY"].where(departed).mask(known_zero, 0)
+
+    # Best estimate of the inbound delay right now. In the air: its departure delay, or how
+    # overdue it already is if that's larger. Not yet departed: how overdue its departure is.
+    in_air = np.maximum(prev["DEPARTURE_DELAY"], now - sched_arr)
+    waiting = (now - sched_dep).clip(lower=0)
+    delay_so_far = (prev["ARRIVAL_DELAY"].where(landed, in_air.where(departed, waiting))
+                    .mask(known_zero, 0))
+
+    # Ground time expected once the plane gets in: scheduled turnaround minus that delay.
+    # Small or negative = the late arrival will push this departure late too.
+    flights["INBOUND_SLACK"] = flights["TURNAROUND_MIN"] - delay_so_far
+    return flights
 
 
 def major_holidays(years):

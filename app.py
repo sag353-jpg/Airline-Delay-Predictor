@@ -286,4 +286,5 @@ if result:
 
 st.space("small")
 st.caption("Estimates from historical patterns, not a guarantee. Doesn't predict cancellations, "
-           "and doesn't yet use live flight status.")
+           "and doesn't yet use live flight status. Weather data by [Open-Meteo.com](https://open-meteo.com/) "
+           "(CC BY 4.0); flight data from the US Bureau of Transportation Statistics.")
